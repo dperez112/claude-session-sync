@@ -176,6 +176,7 @@ def find_session(session_id: str | None) -> tuple[str, Path]:
 def scan_transcript(path: Path) -> dict:
     """Pull the original cwd, title, counts and time range out of a transcript."""
     cwds = collections.Counter()
+    last_cwd = None
     title = custom = None
     first_prompt = None
     n_user = n_assistant = 0
@@ -188,7 +189,8 @@ def scan_transcript(path: Path) -> dict:
             except json.JSONDecodeError:
                 continue
             if isinstance(d.get("cwd"), str):
-                cwds[d["cwd"]] += 1
+                cwds[d["cwd"]] += 1  # Counter keeps first-seen order
+                last_cwd = d["cwd"]
             ts = d.get("timestamp")
             if isinstance(ts, str):
                 t_first = t_first or ts
@@ -217,9 +219,16 @@ def scan_transcript(path: Path) -> dict:
                 n_assistant += 1
             if isinstance(d.get("gitBranch"), str) and d["gitBranch"]:
                 git_branch = d["gitBranch"]
-    cwd = cwds.most_common(1)[0][0] if cwds else None
+    # Claude Code files a session under the folder it started in, and
+    # `claude --resume` only finds it from there, even if the session later
+    # moved. So the session's folder is the cwd whose slug is the project dir's
+    # name; fall back to the first cwd seen if none matches.
+    cwd = next((c for c in cwds if slug_for(c) == path.parent.name), None)
+    if cwd is None and cwds:
+        cwd = next(iter(cwds))
     return {
         "cwd": cwd,
+        "last_cwd": last_cwd,
         "title": custom or title,
         "first_prompt": (first_prompt or "")[:200],
         "user_messages": n_user,
@@ -586,6 +595,8 @@ def cmd_local(a):
             "title": meta["title"] or meta["first_prompt"][:80] or "(untitled)",
             "cwd": cwd,
             "cwd_exists": bool(cwd) and Path(cwd).is_dir(),
+            # set only when the session moved; resume still needs "cwd"
+            "last_cwd": meta["last_cwd"] if meta["last_cwd"] != cwd else None,
             "started_at": meta["started_at"],
             "last_activity_at": meta["last_activity_at"],
             "user_messages": meta["user_messages"],

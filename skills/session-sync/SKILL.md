@@ -54,7 +54,7 @@ The artifact server serves no archive types, so bundles are base64 text. Each pa
    python3 <base>/scripts/sessionsync.py local [--index <saved sessions.json>] [--limit 20] [--cwd <dir> [--below]] [--all]
    ```
    Default to `--limit 20`. For "here" or "this project", pass `--cwd` with the current directory (add `--below` to include subfolders). `--all` also includes sessions with no prompts.
-3. Show a compact table, newest first: title, folder (shorten the home folder to `~`), last activity (relative, e.g. "2h ago"), prompts, size, and vault status (`up to date`, `outdated` or `not pushed`, only when an index was passed). Mark the current session. Add the session ID in a short form (first 8 characters) so the user can refer to it. Say how many more there are when `count` is larger than `shown`.
+3. Show a compact table, newest first: title, folder (shorten the home folder to `~`), last activity (relative, e.g. "2h ago"), prompts, size, and vault status (`up to date`, `outdated` or `not pushed`, only when an index was passed). Mark the current session. `cwd` is the folder to resume from (where the session started); when `last_cwd` is set, the session later moved there, so mention it briefly but keep `cwd` as the resume folder. Add the session ID in a short form (first 8 characters) so the user can refer to it. Say how many more there are when `count` is larger than `shown`.
 4. If `vault_only` is not empty, list those too: sessions in the vault that are not on this machine, which `/session-pull` can install.
 5. Don't read transcripts to describe sessions; the titles come from the script.
 

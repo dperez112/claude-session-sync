@@ -164,6 +164,34 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual([s["session_id"] for s in res["vault_only"]], [SID])
 
 
+    def test_session_that_moved_folders_keeps_its_starting_folder(self):
+        proj = self.a / ".claude" / "projects" / sessionsync.slug_for(str(self.cwd_a))
+        sub = self.cwd_a / "pkg" / "deep"
+        sub.mkdir(parents=True)
+        # Most events happen after moving into a subfolder.
+        with open(proj / f"{SID}.jsonl", "a") as f:
+            for i in range(5):
+                f.write(json.dumps({"type": "user", "cwd": str(sub),
+                                    "timestamp": f"2026-01-01T00:01:0{i}Z",
+                                    "message": {"role": "user", "content": f"step {i}"}}) + "\n")
+
+        _, res = run(["local"], self.a)
+        row = res["sessions"][0]
+        self.assertEqual((row["cwd"], row["last_cwd"]), (str(self.cwd_a), str(sub)))
+
+        self.pack()
+        man = self.tmp / "vault" / "s" / SID
+        self.assertEqual(json.loads((man / "manifest.json").read_text())["cwd"], str(self.cwd_a))
+        target = self.b / "src" / "proj"
+        _, res = run(["unpack", "--manifest", str(man / "manifest.json"),
+                      "--parts-dir", str(man), "--target-cwd", str(target)], self.b)
+        installed = Path(res["installed_to"])
+        self.assertEqual(installed.parent.name, sessionsync.slug_for(str(target)))
+        text = installed.read_text()
+        self.assertIn(f'"cwd":"{target}/pkg/deep"', text)
+        self.assertNotIn(str(self.a), text)
+
+
 class Units(unittest.TestCase):
     def test_path_rewriter_boundaries(self):
         f = sessionsync.make_path_rewriter([("/Users/dan", "/home/d")])
