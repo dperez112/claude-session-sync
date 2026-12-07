@@ -65,7 +65,13 @@ Only the conversation moves. Your code, uncommitted changes, settings, MCP serve
 python3 skills/session-sync/scripts/sessionsync.py config --add-deny '~/Workspace/Work/*'
 ```
 
-Config lives at `~/.config/claude-session-sync/config.json` (`vault_slug`, `deny_cwd_globs`, `extra_redact_patterns`).
+Or the opposite: push only sessions that worked in certain folders. A session needs to have worked in at least one matching folder, even if it started elsewhere. Deny rules still win.
+
+```bash
+python3 skills/session-sync/scripts/sessionsync.py config --add-allow '~/Workspace/Personal/*'
+```
+
+Config lives at `~/.config/claude-session-sync/config.json` (`vault_slug`, `deny_cwd_globs`, `allow_cwd_globs`, `extra_redact_patterns`).
 
 ## CLI reference
 
@@ -74,7 +80,7 @@ sessionsync.py pack   [--session ID] [--index sessions.json] [--previous-parts N
 sessionsync.py unpack --manifest PATH (--parts-dir DIR | --part NAME=PATH ...) [--target-cwd DIR] [--create-cwd] [--force]
 sessionsync.py list   --index sessions.json
 sessionsync.py local  [--index sessions.json] [--cwd DIR [--below]] [--limit N] [--all]
-sessionsync.py config [--set-vault SLUG] [--add-deny GLOB] [--remove-deny GLOB]
+sessionsync.py config [--set-vault SLUG] [--add-deny GLOB] [--remove-deny GLOB] [--add-allow GLOB] [--remove-allow GLOB]
 ```
 
 Every command prints JSON. `unpack` exits 2 when it needs `--target-cwd` and 3 when the session already exists.

@@ -139,6 +139,42 @@ class RoundTrip(unittest.TestCase):
         self.assertIn(str(work), res["error"])
         run(["pack", "--session", SID, "--out", str(self.tmp / "v")], self.a)  # other session unaffected
 
+    def test_allow_glob_needs_one_allowed_folder_and_deny_wins(self):
+        mine = self.a / "personal" / "repo"
+        work = self.a / "work" / "repo"
+        mine.mkdir(parents=True)
+        work.mkdir(parents=True)
+        proj = self.a / ".claude" / "projects" / sessionsync.slug_for(str(self.a))
+        proj.mkdir(parents=True)
+
+        def session(sid, *folders):
+            (proj / f"{sid}.jsonl").write_text("".join(json.dumps(
+                {"type": "user", "cwd": str(f), "timestamp": f"2026-05-01T00:0{i}:00Z",
+                 "message": {"role": "user", "content": f"step {i}"}}) + "\n"
+                for i, f in enumerate(folders)))
+            return sid
+
+        visited = session("33333333-0000-0000-0000-000000000001", self.a, mine)  # starts in ~
+        mixed = session("33333333-0000-0000-0000-000000000002", self.a, mine, work)
+        run(["config", "--add-allow", str(self.a / "personal") + "/*"], self.a)
+
+        _, res = run(["local"], self.a)
+        rows = {r["session_id"]: r for r in res["sessions"]}
+        self.assertNotIn("excluded", rows[visited])
+        self.assertNotIn("excluded", rows[mixed])
+        self.assertEqual(rows[SID]["excluded"]["reason"], "not allowed")  # only in ~/code/proj
+
+        code, res = run(["pack", "--session", SID, "--out", str(self.tmp / "v")], self.a, check=False)
+        self.assertIn("allow globs", res["error"])
+        run(["pack", "--session", visited, "--out", str(self.tmp / "v")], self.a)
+
+        run(["config", "--add-deny", str(self.a / "work") + "/*"], self.a)
+        _, res = run(["local"], self.a)
+        rows = {r["session_id"]: r for r in res["sessions"]}
+        self.assertEqual((rows[mixed]["excluded"]["reason"], rows[mixed]["excluded"]["folder"]),
+                         ("denied", str(work)))
+        self.assertNotIn("excluded", rows[visited])
+
     def test_index_merge(self):
         out = self.pack()
         _, out2 = run(["pack", "--session", SID, "--out", str(self.tmp / "v2"),

@@ -10,7 +10,7 @@ local disk:
   unpack   verify, reassemble, rewrite paths and install a pulled session
   list     show the sessions in a vault index (sessions.json)
   local    show the sessions stored on this machine
-  config   show or edit local settings (vault slug, deny globs)
+  config   show or edit local settings (vault slug, deny and allow globs)
 
 Every command prints a JSON result on stdout; human notes go to stderr.
 """
@@ -56,6 +56,9 @@ DEFAULT_CONFIG = {
     # Sessions whose working directory matches one of these globs are not
     # pushed unless --allow-denied is given (e.g. work repos).
     "deny_cwd_globs": [],
+    # When not empty, only sessions that worked in at least one folder matching
+    # these globs are pushed (unless --allow-denied). Deny globs still win.
+    "allow_cwd_globs": [],
     # Extra regexes to redact, on top of the built-in ones.
     "extra_redact_patterns": [],
 }
@@ -134,15 +137,18 @@ def cmd_config(a):
     if a.set_vault is not None:
         cfg["vault_slug"] = a.set_vault or None
         changed = True
-    for g in a.add_deny or []:
-        if g not in cfg["deny_cwd_globs"]:
-            cfg["deny_cwd_globs"].append(os.path.expanduser(g))
-            changed = True
-    for g in a.remove_deny or []:
-        g = os.path.expanduser(g)
-        if g in cfg["deny_cwd_globs"]:
-            cfg["deny_cwd_globs"].remove(g)
-            changed = True
+    for key, adds, removes in (("deny_cwd_globs", a.add_deny, a.remove_deny),
+                               ("allow_cwd_globs", a.add_allow, a.remove_allow)):
+        for g in adds or []:
+            g = os.path.expanduser(g)
+            if g not in cfg[key]:
+                cfg[key].append(g)
+                changed = True
+        for g in removes or []:
+            g = os.path.expanduser(g)
+            if g in cfg[key]:
+                cfg[key].remove(g)
+                changed = True
     if changed:
         save_config(cfg)
     out({"ok": True, "config_path": str(CONFIG_PATH), "config": cfg})
@@ -173,10 +179,9 @@ def find_session(session_id: str | None) -> tuple[str, Path]:
     return cands[0].stem, cands[0]
 
 
-def find_exclusion(folders, globs):
-    """First (folder, glob) where a folder the session worked in matches an
-    exclusion glob, or None. A session that starts in ~ and then works in an
-    excluded repo is excluded too."""
+def find_match(folders, globs):
+    """First (folder, glob) where one of the folders matches one of the globs,
+    or None. A glob covers the folder itself and everything below it."""
     for folder in folders:
         if not folder:
             continue
@@ -185,6 +190,29 @@ def find_exclusion(folders, globs):
             if fnmatch.fnmatch(folder, g) or fnmatch.fnmatch(folder + "/", g):
                 return folder, g
     return None
+
+
+def exclusion(folders, cfg) -> dict | None:
+    """Why push should refuse a session that worked in these folders, or None.
+
+    - "denied": any folder matches a deny glob (a session that starts in ~ and
+      then works in an excluded repo is excluded too).
+    - "not allowed": allow globs are set and no folder matches any of them.
+    """
+    folders = [f for f in folders if f]
+    hit = find_match(folders, cfg["deny_cwd_globs"])
+    if hit:
+        return {"reason": "denied", "folder": hit[0], "glob": hit[1]}
+    allow = cfg.get("allow_cwd_globs") or []
+    if allow and not find_match(folders, allow):
+        return {"reason": "not allowed", "allowed": [os.path.expanduser(g) for g in allow]}
+    return None
+
+
+def describe_exclusion(ex: dict) -> str:
+    if ex["reason"] == "denied":
+        return f"it worked in {ex['folder']}, which matches deny glob {ex['glob']!r}"
+    return f"it never worked in a folder matching the allow globs {ex['allowed']!r}"
 
 
 def scan_transcript(path: Path) -> dict:
@@ -432,13 +460,11 @@ def cmd_pack(a):
     if not cwd:
         fail("could not find the session's working directory; pass --cwd")
 
-    hit = find_exclusion([cwd, *meta["cwds"]], cfg["deny_cwd_globs"])
-    if hit:
-        folder, g = hit
+    ex = exclusion([cwd, *meta["cwds"]], cfg)
+    if ex:
         if not a.allow_denied:
-            fail(f"session is excluded: it worked in {folder}, which matches deny glob {g!r}; "
-                 "pass --allow-denied to push it anyway")
-        eprint(f"warning: session worked in {folder}, which matches deny glob {g!r}; pushing anyway")
+            fail(f"session is excluded: {describe_exclusion(ex)}; pass --allow-denied to push it anyway")
+        eprint(f"warning: session is excluded ({describe_exclusion(ex)}); pushing anyway")
 
     staging = Path(a.out or tempfile.mkdtemp(prefix="session-sync-push-"))
     staging.mkdir(parents=True, exist_ok=True)
@@ -594,7 +620,7 @@ def cmd_local(a):
     vault = {s["session_id"]: s for s in load_index(a.index)["sessions"]} if a.index else None
     current = os.environ.get("CLAUDE_CODE_SESSION_ID")
     here = os.path.abspath(a.cwd) if a.cwd else None
-    globs = load_config()["deny_cwd_globs"]
+    cfg = load_config()
 
     rows = []
     for jsonl in PROJECTS.glob("*/*.jsonl"):
@@ -623,10 +649,9 @@ def cmd_local(a):
             "size": human_size(size),
             "current": jsonl.stem == current,
         }
-        hit = find_exclusion([cwd, *meta["cwds"]], globs)
-        if hit:
-            # push refuses it without --allow-denied
-            row["excluded"] = {"folder": hit[0], "glob": hit[1]}
+        ex = exclusion([cwd, *meta["cwds"]], cfg)
+        if ex:
+            row["excluded"] = ex  # push refuses it without --allow-denied
         if vault is not None:
             v = vault.get(jsonl.stem)
             if not v:
@@ -814,7 +839,7 @@ def main():
     p.add_argument("--previous-parts", nargs="*", help="part names this session had in the vault before")
     p.add_argument("--out", help="staging dir (default: a new temp dir)")
     p.add_argument("--no-redact", action="store_true", help="skip secret redaction")
-    p.add_argument("--allow-denied", action="store_true", help="push even if a folder the session worked in matches a deny glob")
+    p.add_argument("--allow-denied", action="store_true", help="push even if the session is excluded by the deny or allow globs")
     p.set_defaults(fn=cmd_pack)
 
     p = sub.add_parser("unpack", help="install a session pulled from the vault")
@@ -842,6 +867,8 @@ def main():
     p.add_argument("--set-vault", metavar="SLUG", help="artifact slug of the vault ('' to clear)")
     p.add_argument("--add-deny", action="append", metavar="GLOB")
     p.add_argument("--remove-deny", action="append", metavar="GLOB")
+    p.add_argument("--add-allow", action="append", metavar="GLOB")
+    p.add_argument("--remove-allow", action="append", metavar="GLOB")
     p.set_defaults(fn=cmd_config)
 
     a = ap.parse_args()
