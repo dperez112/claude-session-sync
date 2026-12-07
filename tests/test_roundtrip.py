@@ -1,0 +1,139 @@
+"""Round-trip tests: pack a synthetic session on "device A", unpack it on
+"device B" with a different home folder. Run: python3 -m unittest discover tests
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "session-sync" / "scripts" / "sessionsync.py"
+sys.path.insert(0, str(SCRIPT.parent))
+import sessionsync  # noqa: E402
+
+SID = "11111111-2222-3333-4444-555555555555"
+
+
+def run(args, home, check=True):
+    env = dict(os.environ)
+    env.update(
+        HOME=str(home),
+        CLAUDE_CONFIG_DIR=str(home / ".claude"),
+        CLAUDE_SESSION_SYNC_CONFIG=str(home / "sync.json"),
+    )
+    env.pop("CLAUDE_CODE_SESSION_ID", None)
+    p = subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True, env=env)
+    out = json.loads(p.stdout)
+    if check and not out.get("ok"):
+        raise AssertionError(f"{args[0]} failed: {out}\n{p.stderr}")
+    return p.returncode, out
+
+
+class RoundTrip(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.a = self.tmp / "a" / "home"
+        self.b = self.tmp / "b" / "user2"
+        self.cwd_a = self.a / "code" / "proj"
+        self.cwd_a.mkdir(parents=True)
+        (self.b / "src" / "proj").mkdir(parents=True)
+        proj = self.a / ".claude" / "projects" / sessionsync.slug_for(str(self.cwd_a))
+        (proj / SID / "subagents").mkdir(parents=True)
+        lines = [
+            {"type": "user", "cwd": str(self.cwd_a), "sessionId": SID, "uuid": "u1",
+             "timestamp": "2026-01-01T00:00:00Z",
+             "message": {"role": "user", "content": f"read {self.cwd_a}/main.py"}},
+            {"type": "assistant", "cwd": str(self.cwd_a), "sessionId": SID, "uuid": "u2",
+             "timestamp": "2026-01-01T00:00:05Z",
+             "message": {"role": "assistant", "content": [{"type": "text",
+                         "text": "token sk-ant-api03-" + "x" * 40 + f" memory at {proj}/memory"}]}},
+            {"type": "ai-title", "title": "Test session"},
+        ]
+        (proj / f"{SID}.jsonl").write_text("".join(json.dumps(l) + "\n" for l in lines))
+        (proj / SID / "subagents" / "agent-1.jsonl").write_text(
+            json.dumps({"cwd": str(self.cwd_a), "text": "hi"}) + "\n")
+        self.big_blob = None
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def pack(self, *extra):
+        _, out = run(["pack", "--session", SID, "--out", str(self.tmp / "vault"), *extra], self.a)
+        return out
+
+    def test_pack_unpack_rewrites_paths_and_redacts(self):
+        out = self.pack()
+        self.assertEqual(out["redactions"], {"anthropic-key": 1})
+        man = self.tmp / "vault" / "s" / SID
+        target = self.b / "src" / "proj"
+        _, res = run(["unpack", "--manifest", str(man / "manifest.json"),
+                      "--parts-dir", str(man), "--target-cwd", str(target)], self.b)
+        installed = Path(res["installed_to"])
+        self.assertEqual(installed.parent.name, sessionsync.slug_for(str(target)))
+        text = installed.read_text() + (installed.parent / SID / "subagents" / "agent-1.jsonl").read_text()
+        self.assertNotIn(str(self.a), text)
+        self.assertIn(f'"cwd":"{target}"', text.replace('": "', '":"'))
+        self.assertIn(str(installed.parent) + "/memory", text)
+        self.assertIn("[REDACTED:anthropic-key]", text)
+        self.assertIn(f"claude --resume {SID}", res["resume_command"])
+
+    def test_refuses_overwrite_and_needs_target(self):
+        self.pack()
+        shutil.rmtree(self.a / "code")  # device A's folder must not exist on "device B"
+        man = self.tmp / "vault" / "s" / SID
+        code, res = run(["unpack", "--manifest", str(man / "manifest.json"), "--parts-dir", str(man)],
+                        self.b, check=False)
+        self.assertEqual((code, res["error"]), (2, "need_target_cwd"))
+        args = ["unpack", "--manifest", str(man / "manifest.json"), "--parts-dir", str(man),
+                "--target-cwd", str(self.b / "src" / "proj")]
+        run(args, self.b)
+        code, res = run(args, self.b, check=False)
+        self.assertEqual((code, res["error"]), (3, "exists"))
+        run(args + ["--force"], self.b)
+
+    def test_checksum_mismatch(self):
+        self.pack()
+        man = self.tmp / "vault" / "s" / SID
+        part = man / "bundle.b64.txt"
+        part.write_bytes(part.read_bytes() + b"QQ==\n")
+        code, res = run(["unpack", "--manifest", str(man / "manifest.json"), "--parts-dir", str(man),
+                         "--target-cwd", str(self.b / "src" / "proj")], self.b, check=False)
+        self.assertFalse(res["ok"])
+        self.assertIn("checksum", res["error"])
+
+    def test_deny_glob(self):
+        run(["config", "--add-deny", str(self.a / "code") + "/*"], self.a)
+        code, res = run(["pack", "--session", SID, "--out", str(self.tmp / "v")], self.a, check=False)
+        self.assertIn("deny glob", res["error"])
+        run(["pack", "--session", SID, "--out", str(self.tmp / "v"), "--allow-denied"], self.a)
+
+    def test_index_merge(self):
+        out = self.pack()
+        _, out2 = run(["pack", "--session", SID, "--out", str(self.tmp / "v2"),
+                       "--index", str(self.tmp / "vault" / "sessions.json")], self.a)
+        idx = json.loads((self.tmp / "v2" / "sessions.json").read_text())
+        self.assertEqual([s["session_id"] for s in idx["sessions"]], [SID])
+        self.assertEqual(idx["sessions"][0]["title"], "Test session")
+
+
+class Units(unittest.TestCase):
+    def test_path_rewriter_boundaries(self):
+        f = sessionsync.make_path_rewriter([("/Users/dan", "/home/d")])
+        self.assertEqual(f("/Users/dan/x /Users/danny /Users/dan-x /Users/dan"),
+                         "/home/d/x /Users/danny /Users/dan-x /home/d")
+
+    def test_redactor_keeps_prefix(self):
+        r = sessionsync.Redactor([])
+        self.assertEqual(r('password="hunter2hunter2"'), 'password="[REDACTED:assigned-secret]"')
+        self.assertEqual(r("plain text"), "plain text")
+
+    def test_slug(self):
+        self.assertEqual(sessionsync.slug_for("/Users/d/repo/.claude/wt"), "-Users-d-repo--claude-wt")
+
+
+if __name__ == "__main__":
+    unittest.main()
