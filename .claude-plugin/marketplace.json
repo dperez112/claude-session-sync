@@ -1,0 +1,11 @@
+{
+  "name": "claude-session-sync",
+  "owner": { "name": "dperez112" },
+  "plugins": [
+    {
+      "name": "session-sync",
+      "source": "./",
+      "description": "Move Claude Code sessions between devices, stored in a private Claude artifact."
+    }
+  ]
+}

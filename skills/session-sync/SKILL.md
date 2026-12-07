@@ -1,0 +1,79 @@
+---
+name: session-sync
+description: Move Claude Code sessions between devices using a private Claude artifact (the "session vault") as storage. Use when the user wants to push, upload, save, send or sync the current (or another) Claude Code session so they can continue it on another computer, or to pull, download, restore, import or resume a session that was pushed from another device. Also covers listing what is in the vault.
+---
+
+# Session sync
+
+Claude Code keeps each session at `~/.claude/projects/<cwd-slug>/<session-id>.jsonl`, plus a `<session-id>/` folder of subagent transcripts and tool results. This skill bundles those files, stores them in one private Claude artifact (the **vault**) with the `claude-artifacts` tools, and installs them on another device with the paths rewritten so that `claude --resume <id>` works there.
+
+All local disk work is done by `scripts/sessionsync.py` in this skill's base directory (Python 3, standard library only). Call it as `python3 <base>/scripts/sessionsync.py <command>`. Each command prints one JSON object on stdout; read `ok` and `error` from it.
+
+**Never read a bundle, manifest or transcript into the conversation.** Move bundle files only with `publish_files` (reads from disk) and `read_file` with `paths` (saves to disk). That keeps multi-megabyte transcripts out of context and the bytes exact.
+
+## Vault layout
+
+One artifact, titled "Claude Code session vault":
+
+```
+index.html                         human-readable list of sessions
+sessions.json                      machine-readable index
+s/<session-id>/manifest.json       metadata, original paths, checksums, part list
+s/<session-id>/bundle.b64.txt      gzipped tar of the session, base64 text
+s/<session-id>/bundle.b64.partNNN.txt   (instead, when over 3.5 MiB)
+```
+
+The artifact server serves no archive types, so bundles are base64 text. Each part stays under 3.5 MiB so it fits in one `read_file` call (4 MiB limit).
+
+## Finding the vault
+
+1. `python3 <base>/scripts/sessionsync.py config` and use `config.vault_slug` if set.
+2. Otherwise `list_artifacts` with `query: "Claude Code session vault"`. If exactly one artifact of the user's own (`mine`) matches, save it: `config --set-vault <slug>`. If several match, ask which one.
+3. If none exists: on push, create it (step 4 of Push publishes without `slug`). On pull, tell the user there is nothing to pull yet.
+
+## Push
+
+1. **Pick the session.** Default is the current session (the script reads `CLAUDE_CODE_SESSION_ID`). If the user names another, pass `--session <id>`.
+2. **Get the current index** (skip if the vault doesn't exist yet): `read_file` on the vault with `paths: ["sessions.json"]`. It is saved to disk; note the saved path from the result. If this session is already in it, note its `parts` list too.
+3. **Pack:**
+   ```
+   python3 <base>/scripts/sessionsync.py pack --index <saved sessions.json> [--previous-parts <names...>] [--session <id>]
+   ```
+   - If it fails with a deny-glob error, the session is from a directory the user excluded (e.g. work repos). Tell them and push only if they say to, with `--allow-denied`.
+   - Report `redactions` if not empty (counts of secrets replaced with `[REDACTED:<kind>]`). Only pass `--no-redact` if the user asks.
+4. **Publish** with `publish_files`, passing the `publish_files` array from the pack output as `files` (each item already has `as` and `path`) and the pack output's `remove` array as `remove`:
+   - Existing vault: `slug` and `base_version` (from `list_files` or `get_artifact`). If the artifact's read value isn't `owner`, pass `shared_live` too. On a version conflict, re-read the index and pack again.
+   - New vault: no slug, `title: "Claude Code session vault"`, `icon: "archive"`. Then save the slug with `config --set-vault <slug>`.
+5. **Confirm** with `list_files`: each path in the pack output's `checksums` must be listed with that `sha256`. Then tell the user the session ID, title, size, and that they can run `/session-pull` on the other device.
+
+## Pull
+
+1. **List** what's in the vault: `read_file` with `paths: ["sessions.json"]`, then `python3 <base>/scripts/sessionsync.py list --index <saved path>`. Show the user a short list (title, directory, source host, pushed time) and let them pick, unless they already named a session or there is only one.
+2. **Download** with `read_file` and `paths: ["s/<id>/manifest.json", <each part, s/<id>/<name>>]`. Take part names from the index entry's `parts`. Keep each call under 4 MiB in total: when there are several parts, fetch one part per call.
+3. **Locate the saved files.** The client saves each file and reports its path. Usually they land in one folder that keeps the vault's layout (`.../artifact-files/<slug>/s/<id>/`); then pass that folder as `--parts-dir`. If the names were changed, pass each part as `--part <name>=<saved path>` instead.
+4. **Unpack:**
+   ```
+   python3 <base>/scripts/sessionsync.py unpack --manifest <saved manifest.json> --parts-dir <dir>
+   ```
+   It checks every checksum, then works out the local directory: the same path if it exists here, else the same path relative to the home folder.
+   - `error: "need_target_cwd"` (exit 2): no matching folder. The output has `original_cwd` and `git` (remote, branch, commit). Look for a local clone of that remote if one is obvious (e.g. `git -C <candidate> config --get remote.origin.url`), otherwise ask the user where the project lives on this machine. Re-run with `--target-cwd <dir>` (add `--create-cwd` only if they want an empty folder created).
+   - `error: "exists"` (exit 3): the session is already installed here. Ask before re-running with `--force`, which replaces the local copy (any local continuation of it is lost).
+5. **Report** the `warnings` (different git remote, or the checkout is on another commit or had uncommitted changes when pushed, meaning the code the session talks about may not match) and give the `resume_command` in its own `bash` code block. The user runs it themselves; a session cannot resume itself.
+
+## What doesn't move
+
+Only the conversation moves. The project's files, uncommitted changes, `~/.claude` settings, MCP servers, and memory files stay put. If the manifest shows the source checkout was dirty, tell the user to commit and push it on the other device first.
+
+## Privacy
+
+Transcripts contain raw tool output: file contents, command output, sometimes credentials. Redaction catches common token formats only. The vault is private to the user, but it lives in their claude.ai organization, and **every push adds a version to the artifact's history that removing files later doesn't erase.** If the user is on a work account, mention this the first time they push. To exclude directories permanently: `config --add-deny '<glob>'`, e.g. `config --add-deny '~/Workspace/Work/*'`.
+
+## Config
+
+`~/.config/claude-session-sync/config.json` (override with `CLAUDE_SESSION_SYNC_CONFIG`):
+
+| key | meaning |
+|---|---|
+| `vault_slug` | slug of the vault artifact |
+| `deny_cwd_globs` | sessions from matching directories are not pushed without `--allow-denied` |
+| `extra_redact_patterns` | extra regexes to redact on push (a named group `v` limits it to that part) |
