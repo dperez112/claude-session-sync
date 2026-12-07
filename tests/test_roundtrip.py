@@ -110,6 +110,34 @@ class RoundTrip(unittest.TestCase):
         code, res = run(["pack", "--session", SID, "--out", str(self.tmp / "v")], self.a, check=False)
         self.assertIn("deny glob", res["error"])
         run(["pack", "--session", SID, "--out", str(self.tmp / "v"), "--allow-denied"], self.a)
+        _, res = run(["local"], self.a)
+        self.assertEqual(res["sessions"][0]["excluded"]["folder"], str(self.cwd_a))
+
+    def test_exclusion_covers_folders_visited_later(self):
+        # The session starts in home (not excluded) and then works in an excluded repo.
+        work = self.a / "work" / "repo"
+        work.mkdir(parents=True)
+        proj = self.a / ".claude" / "projects" / sessionsync.slug_for(str(self.a))
+        proj.mkdir(parents=True)
+        sid = "22222222-3333-4444-5555-666666666666"
+        (proj / f"{sid}.jsonl").write_text("".join(json.dumps(l) + "\n" for l in [
+            {"type": "user", "cwd": str(self.a), "timestamp": "2026-04-01T00:00:00Z",
+             "message": {"role": "user", "content": "start at home"}},
+            {"type": "user", "cwd": str(work), "timestamp": "2026-04-01T00:01:00Z",
+             "message": {"role": "user", "content": "now in the work repo"}},
+        ]))
+        run(["config", "--add-deny", str(self.a / "work") + "/*"], self.a)
+
+        _, res = run(["local"], self.a)
+        rows = {r["session_id"]: r for r in res["sessions"]}
+        self.assertEqual(rows[sid]["cwd"], str(self.a))
+        self.assertEqual(rows[sid]["excluded"]["folder"], str(work))
+        self.assertNotIn("excluded", rows[SID])
+
+        code, res = run(["pack", "--session", sid, "--out", str(self.tmp / "v")], self.a, check=False)
+        self.assertFalse(res["ok"])
+        self.assertIn(str(work), res["error"])
+        run(["pack", "--session", SID, "--out", str(self.tmp / "v")], self.a)  # other session unaffected
 
     def test_index_merge(self):
         out = self.pack()

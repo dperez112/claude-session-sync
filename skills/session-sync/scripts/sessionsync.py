@@ -173,6 +173,20 @@ def find_session(session_id: str | None) -> tuple[str, Path]:
     return cands[0].stem, cands[0]
 
 
+def find_exclusion(folders, globs):
+    """First (folder, glob) where a folder the session worked in matches an
+    exclusion glob, or None. A session that starts in ~ and then works in an
+    excluded repo is excluded too."""
+    for folder in folders:
+        if not folder:
+            continue
+        for g in globs:
+            g = os.path.expanduser(g)
+            if fnmatch.fnmatch(folder, g) or fnmatch.fnmatch(folder + "/", g):
+                return folder, g
+    return None
+
+
 def scan_transcript(path: Path) -> dict:
     """Pull the original cwd, title, counts and time range out of a transcript."""
     cwds = collections.Counter()
@@ -229,6 +243,7 @@ def scan_transcript(path: Path) -> dict:
     return {
         "cwd": cwd,
         "last_cwd": last_cwd,
+        "cwds": list(cwds),  # every folder the session worked in, first-seen order
         "title": custom or title,
         "first_prompt": (first_prompt or "")[:200],
         "user_messages": n_user,
@@ -417,11 +432,13 @@ def cmd_pack(a):
     if not cwd:
         fail("could not find the session's working directory; pass --cwd")
 
-    for g in cfg["deny_cwd_globs"]:
-        if fnmatch.fnmatch(cwd, g) or fnmatch.fnmatch(cwd + "/", g):
-            if not a.allow_denied:
-                fail(f"session cwd {cwd} matches deny glob {g!r}; pass --allow-denied to push it anyway")
-            eprint(f"warning: {cwd} matches deny glob {g!r}, pushing anyway")
+    hit = find_exclusion([cwd, *meta["cwds"]], cfg["deny_cwd_globs"])
+    if hit:
+        folder, g = hit
+        if not a.allow_denied:
+            fail(f"session is excluded: it worked in {folder}, which matches deny glob {g!r}; "
+                 "pass --allow-denied to push it anyway")
+        eprint(f"warning: session worked in {folder}, which matches deny glob {g!r}; pushing anyway")
 
     staging = Path(a.out or tempfile.mkdtemp(prefix="session-sync-push-"))
     staging.mkdir(parents=True, exist_ok=True)
@@ -577,6 +594,7 @@ def cmd_local(a):
     vault = {s["session_id"]: s for s in load_index(a.index)["sessions"]} if a.index else None
     current = os.environ.get("CLAUDE_CODE_SESSION_ID")
     here = os.path.abspath(a.cwd) if a.cwd else None
+    globs = load_config()["deny_cwd_globs"]
 
     rows = []
     for jsonl in PROJECTS.glob("*/*.jsonl"):
@@ -605,6 +623,10 @@ def cmd_local(a):
             "size": human_size(size),
             "current": jsonl.stem == current,
         }
+        hit = find_exclusion([cwd, *meta["cwds"]], globs)
+        if hit:
+            # push refuses it without --allow-denied
+            row["excluded"] = {"folder": hit[0], "glob": hit[1]}
         if vault is not None:
             v = vault.get(jsonl.stem)
             if not v:
@@ -792,7 +814,7 @@ def main():
     p.add_argument("--previous-parts", nargs="*", help="part names this session had in the vault before")
     p.add_argument("--out", help="staging dir (default: a new temp dir)")
     p.add_argument("--no-redact", action="store_true", help="skip secret redaction")
-    p.add_argument("--allow-denied", action="store_true", help="push even if cwd matches a deny glob")
+    p.add_argument("--allow-denied", action="store_true", help="push even if a folder the session worked in matches a deny glob")
     p.set_defaults(fn=cmd_pack)
 
     p = sub.add_parser("unpack", help="install a session pulled from the vault")

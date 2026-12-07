@@ -59,7 +59,7 @@ Only the conversation moves. Your code, uncommitted changes, settings, MCP serve
 
 - The vault starts **private to you**, but it lives in your claude.ai organization. If you use a work account, your employer's org stores it.
 - Every push adds an **artifact version**. Removing a session from the vault later doesn't erase it from version history. Deleting the artifact does.
-- Redaction is pattern-based and won't catch everything (e.g. file contents with customer data). Exclude whole directories:
+- Redaction is pattern-based and won't catch everything (e.g. file contents with customer data). Exclude whole directories. A session is excluded if any folder it worked in matches, even one it moved into after starting elsewhere; `/session-list` marks those sessions **excluded**:
 
 ```bash
 python3 skills/session-sync/scripts/sessionsync.py config --add-deny '~/Workspace/Work/*'
