@@ -28,10 +28,11 @@ Requirements: Python 3 (standard library only), and a Claude Code client with th
 
 ## Use
 
-- `/session-push`: pushes the current session. Use `/session-push <session-id>` for another one.
+- `/session-push`: pushes the current session. Name others by ID or short ID to push them instead, several at once if you like (`/session-push 3d19b1ed 769ef58b`), or use `/session-push pick` to choose from a list. Excluded sessions are skipped and reported.
 - `/session-pull`: lists the vault and installs the session you pick, then prints `cd <dir> && claude --resume <id>` for you to run.
+- `/session-list`: shows the sessions on this machine (title, folder, last activity, prompts, size) and whether each is in the vault and up to date. `/session-list here` limits it to the current folder.
 
-Without the plugin commands, just ask: "push this session to my vault" / "pull my last session from the vault".
+Without the plugin commands, just ask: "push this session to my vault" / "pull my last session from the vault" / "show my sessions".
 
 ## How it works
 
@@ -58,21 +59,28 @@ Only the conversation moves. Your code, uncommitted changes, settings, MCP serve
 
 - The vault starts **private to you**, but it lives in your claude.ai organization. If you use a work account, your employer's org stores it.
 - Every push adds an **artifact version**. Removing a session from the vault later doesn't erase it from version history. Deleting the artifact does.
-- Redaction is pattern-based and won't catch everything (e.g. file contents with customer data). Exclude whole directories:
+- Redaction is pattern-based and won't catch everything (e.g. file contents with customer data). Exclude whole directories. A session is excluded if any folder it worked in matches, even one it moved into after starting elsewhere; `/session-list` marks those sessions **excluded**:
 
 ```bash
 python3 skills/session-sync/scripts/sessionsync.py config --add-deny '~/Workspace/Work/*'
 ```
 
-Config lives at `~/.config/claude-session-sync/config.json` (`vault_slug`, `deny_cwd_globs`, `extra_redact_patterns`).
+Or the opposite: push only sessions that worked in certain folders. A session needs to have worked in at least one matching folder, even if it started elsewhere. Deny rules still win.
+
+```bash
+python3 skills/session-sync/scripts/sessionsync.py config --add-allow '~/Workspace/Personal/*'
+```
+
+Config lives at `~/.config/claude-session-sync/config.json` (`vault_slug`, `deny_cwd_globs`, `allow_cwd_globs`, `extra_redact_patterns`).
 
 ## CLI reference
 
 ```
-sessionsync.py pack   [--session ID] [--index sessions.json] [--previous-parts N...] [--out DIR] [--no-redact] [--allow-denied]
+sessionsync.py pack   [--session ID ...] [--index sessions.json] [--previous-parts N...] [--out DIR] [--no-redact] [--allow-denied]
 sessionsync.py unpack --manifest PATH (--parts-dir DIR | --part NAME=PATH ...) [--target-cwd DIR] [--create-cwd] [--force]
 sessionsync.py list   --index sessions.json
-sessionsync.py config [--set-vault SLUG] [--add-deny GLOB] [--remove-deny GLOB]
+sessionsync.py local  [--index sessions.json] [--cwd DIR [--below]] [--limit N] [--all]
+sessionsync.py config [--set-vault SLUG] [--add-deny GLOB] [--remove-deny GLOB] [--add-allow GLOB] [--remove-allow GLOB]
 ```
 
 Every command prints JSON. `unpack` exits 2 when it needs `--target-cwd` and 3 when the session already exists.

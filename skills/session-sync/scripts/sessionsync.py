@@ -9,7 +9,8 @@ local disk:
   pack     bundle a session into a staging dir laid out like the vault
   unpack   verify, reassemble, rewrite paths and install a pulled session
   list     show the sessions in a vault index (sessions.json)
-  config   show or edit local settings (vault slug, deny globs)
+  local    show the sessions stored on this machine
+  config   show or edit local settings (vault slug, deny and allow globs)
 
 Every command prints a JSON result on stdout; human notes go to stderr.
 """
@@ -55,6 +56,9 @@ DEFAULT_CONFIG = {
     # Sessions whose working directory matches one of these globs are not
     # pushed unless --allow-denied is given (e.g. work repos).
     "deny_cwd_globs": [],
+    # When not empty, only sessions that worked in at least one folder matching
+    # these globs are pushed (unless --allow-denied). Deny globs still win.
+    "allow_cwd_globs": [],
     # Extra regexes to redact, on top of the built-in ones.
     "extra_redact_patterns": [],
 }
@@ -133,15 +137,18 @@ def cmd_config(a):
     if a.set_vault is not None:
         cfg["vault_slug"] = a.set_vault or None
         changed = True
-    for g in a.add_deny or []:
-        if g not in cfg["deny_cwd_globs"]:
-            cfg["deny_cwd_globs"].append(os.path.expanduser(g))
-            changed = True
-    for g in a.remove_deny or []:
-        g = os.path.expanduser(g)
-        if g in cfg["deny_cwd_globs"]:
-            cfg["deny_cwd_globs"].remove(g)
-            changed = True
+    for key, adds, removes in (("deny_cwd_globs", a.add_deny, a.remove_deny),
+                               ("allow_cwd_globs", a.add_allow, a.remove_allow)):
+        for g in adds or []:
+            g = os.path.expanduser(g)
+            if g not in cfg[key]:
+                cfg[key].append(g)
+                changed = True
+        for g in removes or []:
+            g = os.path.expanduser(g)
+            if g in cfg[key]:
+                cfg[key].remove(g)
+                changed = True
     if changed:
         save_config(cfg)
     out({"ok": True, "config_path": str(CONFIG_PATH), "config": cfg})
@@ -155,10 +162,18 @@ def find_session(session_id: str | None) -> tuple[str, Path]:
     if not PROJECTS.is_dir():
         fail(f"no Claude Code projects dir at {PROJECTS}")
     if session_id:
+        if not re.fullmatch(r"[0-9a-fA-F-]{4,36}", session_id):
+            fail(f"{session_id!r} is not a session ID (or the start of one)")
         hits = list(PROJECTS.glob(f"*/{session_id}.jsonl"))
         if not hits:
+            # A short ID, like the first 8 characters `local` shows.
+            hits = list(PROJECTS.glob(f"*/{session_id}*.jsonl"))
+        ids = {h.stem for h in hits}
+        if not ids:
             fail(f"session {session_id} not found under {PROJECTS}")
-        return session_id, hits[0]
+        if len(ids) > 1:
+            fail(f"{session_id} matches several sessions ({', '.join(sorted(ids))}); use more characters")
+        return hits[0].stem, hits[0]
     env_id = os.environ.get("CLAUDE_CODE_SESSION_ID")
     if env_id:
         hits = list(PROJECTS.glob(f"*/{env_id}.jsonl"))
@@ -172,9 +187,46 @@ def find_session(session_id: str | None) -> tuple[str, Path]:
     return cands[0].stem, cands[0]
 
 
+def find_match(folders, globs):
+    """First (folder, glob) where one of the folders matches one of the globs,
+    or None. A glob covers the folder itself and everything below it."""
+    for folder in folders:
+        if not folder:
+            continue
+        for g in globs:
+            g = os.path.expanduser(g)
+            if fnmatch.fnmatch(folder, g) or fnmatch.fnmatch(folder + "/", g):
+                return folder, g
+    return None
+
+
+def exclusion(folders, cfg) -> dict | None:
+    """Why push should refuse a session that worked in these folders, or None.
+
+    - "denied": any folder matches a deny glob (a session that starts in ~ and
+      then works in an excluded repo is excluded too).
+    - "not allowed": allow globs are set and no folder matches any of them.
+    """
+    folders = [f for f in folders if f]
+    hit = find_match(folders, cfg["deny_cwd_globs"])
+    if hit:
+        return {"reason": "denied", "folder": hit[0], "glob": hit[1]}
+    allow = cfg.get("allow_cwd_globs") or []
+    if allow and not find_match(folders, allow):
+        return {"reason": "not allowed", "allowed": [os.path.expanduser(g) for g in allow]}
+    return None
+
+
+def describe_exclusion(ex: dict) -> str:
+    if ex["reason"] == "denied":
+        return f"it worked in {ex['folder']}, which matches deny glob {ex['glob']!r}"
+    return f"it never worked in a folder matching the allow globs {ex['allowed']!r}"
+
+
 def scan_transcript(path: Path) -> dict:
     """Pull the original cwd, title, counts and time range out of a transcript."""
     cwds = collections.Counter()
+    last_cwd = None
     title = custom = None
     first_prompt = None
     n_user = n_assistant = 0
@@ -187,7 +239,8 @@ def scan_transcript(path: Path) -> dict:
             except json.JSONDecodeError:
                 continue
             if isinstance(d.get("cwd"), str):
-                cwds[d["cwd"]] += 1
+                cwds[d["cwd"]] += 1  # Counter keeps first-seen order
+                last_cwd = d["cwd"]
             ts = d.get("timestamp")
             if isinstance(ts, str):
                 t_first = t_first or ts
@@ -197,24 +250,36 @@ def scan_transcript(path: Path) -> dict:
                 title = d.get("title") or d.get("aiTitle") or title
             elif typ == "custom-title":
                 custom = d.get("customTitle") or d.get("title") or custom
-            elif typ == "user":
-                n_user += 1
-                if first_prompt is None:
-                    c = (d.get("message") or {}).get("content")
-                    if isinstance(c, str):
-                        first_prompt = c
-                    elif isinstance(c, list):
-                        for part in c:
-                            if isinstance(part, dict) and part.get("type") == "text":
-                                first_prompt = part.get("text")
-                                break
-            elif typ == "assistant":
+            elif typ == "user" and not d.get("isMeta") and not d.get("isSidechain"):
+                # Tool results also arrive as "user" events; count only prompts.
+                c = (d.get("message") or {}).get("content")
+                text = None
+                if isinstance(c, str):
+                    text = c
+                elif isinstance(c, list):
+                    for part in c:
+                        if isinstance(part, dict) and part.get("type") == "text":
+                            text = part.get("text")
+                            break
+                if text is not None and not text.startswith("<"):
+                    n_user += 1
+                    if first_prompt is None:
+                        first_prompt = text
+            elif typ == "assistant" and not d.get("isSidechain"):
                 n_assistant += 1
             if isinstance(d.get("gitBranch"), str) and d["gitBranch"]:
                 git_branch = d["gitBranch"]
-    cwd = cwds.most_common(1)[0][0] if cwds else None
+    # Claude Code files a session under the folder it started in, and
+    # `claude --resume` only finds it from there, even if the session later
+    # moved. So the session's folder is the cwd whose slug is the project dir's
+    # name; fall back to the first cwd seen if none matches.
+    cwd = next((c for c in cwds if slug_for(c) == path.parent.name), None)
+    if cwd is None and cwds:
+        cwd = next(iter(cwds))
     return {
         "cwd": cwd,
+        "last_cwd": last_cwd,
+        "cwds": list(cwds),  # every folder the session worked in, first-seen order
         "title": custom or title,
         "first_prompt": (first_prompt or "")[:200],
         "user_messages": n_user,
@@ -393,24 +458,15 @@ def render_index_html(idx: dict) -> str:
 # ---------------------------------------------------------------- pack
 
 
-def cmd_pack(a):
-    cfg = load_config()
-    sid, jsonl = find_session(a.session)
+# publish_files limits: 256 files and 64 MiB per call. Leave headroom.
+MAX_PUBLISH_FILES = 250
+MAX_PUBLISH_BYTES = 60 * 1024 * 1024
+
+
+def pack_one(sid: str, jsonl: Path, meta: dict, cwd: str, cfg: dict, a, staging: Path) -> dict:
+    """Bundle one session into staging/s/<sid>/ and return its manifest."""
     proj_dir = jsonl.parent
     side_dir = proj_dir / sid
-    meta = scan_transcript(jsonl)
-    cwd = meta["cwd"] or a.cwd
-    if not cwd:
-        fail("could not find the session's working directory; pass --cwd")
-
-    for g in cfg["deny_cwd_globs"]:
-        if fnmatch.fnmatch(cwd, g) or fnmatch.fnmatch(cwd + "/", g):
-            if not a.allow_denied:
-                fail(f"session cwd {cwd} matches deny glob {g!r}; pass --allow-denied to push it anyway")
-            eprint(f"warning: {cwd} matches deny glob {g!r}, pushing anyway")
-
-    staging = Path(a.out or tempfile.mkdtemp(prefix="session-sync-push-"))
-    staging.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="session-sync-work-"))
     try:
         # Copy the session into a scratch tree: <id>.jsonl and <id>/...
@@ -492,17 +548,60 @@ def cmd_pack(a):
         "parts": parts,
     }
     (sdir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return manifest
+
+
+def cmd_pack(a):
+    cfg = load_config()
+    wanted = a.session or [None]  # None: the current session
+
+    # Resolve every session first, so a typo fails before any work.
+    picked, skipped, seen = [], [], set()
+    for want in wanted:
+        sid, jsonl = find_session(want)
+        if sid in seen:
+            continue
+        seen.add(sid)
+        meta = scan_transcript(jsonl)
+        cwd = meta["cwd"] or a.cwd
+        if not cwd:
+            fail(f"could not find the working directory of session {sid}; pass --cwd")
+        ex = exclusion([cwd, *meta["cwds"]], cfg)
+        if ex and not a.allow_denied:
+            skipped.append({"session_id": sid, "title": meta["title"], "excluded": ex,
+                            "why": describe_exclusion(ex)})
+            continue
+        if ex:
+            eprint(f"warning: session {sid} is excluded ({describe_exclusion(ex)}); pushing anyway")
+        picked.append((sid, jsonl, meta, cwd))
+
+    if not picked:
+        if len(skipped) == 1:
+            fail(f"session is excluded: {skipped[0]['why']}; pass --allow-denied to push it anyway")
+        out({"ok": False, "error": "every session is excluded; pass --allow-denied to push them anyway",
+             "skipped": skipped})
+        sys.exit(1)
+
+    staging = Path(a.out or tempfile.mkdtemp(prefix="session-sync-push-"))
+    staging.mkdir(parents=True, exist_ok=True)
+    idx = load_index(a.index)
+    before = {s.get("session_id"): s for s in idx["sessions"]}
+
+    manifests = [pack_one(sid, jsonl, meta, cwd, cfg, a, staging) for sid, jsonl, meta, cwd in picked]
 
     # Merge into the vault index.
-    idx = load_index(a.index)
     entry_keys = [
         "session_id", "title", "first_prompt", "cwd", "host", "pushed_at",
         "last_activity_at", "user_messages", "assistant_messages", "bundle_bytes",
     ]
-    entry = {k: manifest[k] for k in entry_keys}
-    entry["git_remote"] = manifest["git"].get("remote")
-    entry["parts"] = [p["name"] for p in parts]
-    idx["sessions"] = [s for s in idx["sessions"] if s.get("session_id") != sid] + [entry]
+    new_ids = {m["session_id"] for m in manifests}
+    entries = []
+    for m in manifests:
+        entry = {k: m[k] for k in entry_keys}
+        entry["git_remote"] = m["git"].get("remote")
+        entry["parts"] = [p["name"] for p in m["parts"]]
+        entries.append(entry)
+    idx["sessions"] = [s for s in idx["sessions"] if s.get("session_id") not in new_ids] + entries
     idx["format"] = FORMAT_VERSION
     idx["updated_at"] = now_iso()
     (staging / "sessions.json").write_text(json.dumps(idx, indent=2) + "\n")
@@ -511,29 +610,50 @@ def cmd_pack(a):
     files = [
         {"as": "index.html", "path": str(staging / "index.html")},
         {"as": "sessions.json", "path": str(staging / "sessions.json")},
-        {"as": f"s/{sid}/manifest.json", "path": str(sdir / "manifest.json")},
-    ] + [{"as": f"s/{sid}/{p['name']}", "path": str(sdir / p["name"])} for p in parts]
-    # Old parts of this session that the new push no longer has.
-    stale = []
-    if a.previous_parts:
-        keep = {p["name"] for p in parts}
-        stale = [f"s/{sid}/{n}" for n in a.previous_parts if n not in keep]
+    ]
+    stale, checksums, redactions = [], {}, collections.Counter()
+    for m in manifests:
+        sid, sdir = m["session_id"], staging / "s" / m["session_id"]
+        files.append({"as": f"s/{sid}/manifest.json", "path": str(sdir / "manifest.json")})
+        files += [{"as": f"s/{sid}/{p['name']}", "path": str(sdir / p["name"])} for p in m["parts"]]
+        checksums.update({f"s/{sid}/{p['name']}": p["sha256"] for p in m["parts"]})
+        redactions.update(m["redactions"])
+        # Old parts of this session that the new push no longer has: from the
+        # index, plus --previous-parts when pushing a single session.
+        old = set((before.get(sid) or {}).get("parts") or [])
+        if a.previous_parts and len(manifests) == 1:
+            old |= set(a.previous_parts)
+        keep = {p["name"] for p in m["parts"]}
+        stale += [f"s/{sid}/{n}" for n in sorted(old - keep)]
 
-    out({
+    total = sum(Path(f["path"]).stat().st_size for f in files)
+    if len(files) > MAX_PUBLISH_FILES or total > MAX_PUBLISH_BYTES:
+        fail(f"{len(manifests)} sessions make {len(files)} files, {human_size(total)}: more than one "
+             "publish_files call takes; push fewer sessions at once")
+
+    sessions = [{
+        "session_id": m["session_id"],
+        "title": m["title"],
+        "cwd": m["cwd"],
+        "raw_bytes": m["raw_bytes"],
+        "bundle_bytes": m["bundle_bytes"],
+        "parts": len(m["parts"]),
+        "redactions": m["redactions"],
+    } for m in manifests]
+    res = {
         "ok": True,
-        "session_id": sid,
-        "title": manifest["title"],
-        "cwd": cwd,
+        "sessions": sessions,
+        "skipped": skipped,  # excluded by the deny or allow globs
         "staging": str(staging),
-        "raw_bytes": manifest["raw_bytes"],
-        "bundle_bytes": len(data),
-        "parts": len(parts),
-        "redactions": manifest["redactions"],
+        "redactions": dict(redactions),
         "publish_files": files,
         "remove": stale,
         # Compare with list_files' sha256 after publishing.
-        "checksums": {f"s/{sid}/{p['name']}": p["sha256"] for p in parts},
-    })
+        "checksums": checksums,
+    }
+    if len(sessions) == 1:
+        res.update({k: sessions[0][k] for k in ("session_id", "title", "cwd", "raw_bytes", "bundle_bytes", "parts")})
+    out(res)
 
 
 # ---------------------------------------------------------------- list
@@ -543,6 +663,82 @@ def cmd_list(a):
     idx = load_index(a.index)
     rows = sorted(idx["sessions"], key=lambda s: s.get("pushed_at", ""), reverse=True)
     out({"ok": True, "count": len(rows), "sessions": rows})
+
+
+# ---------------------------------------------------------------- local
+
+
+def human_size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n} B"
+
+
+def cmd_local(a):
+    """List the sessions stored on this machine, newest first."""
+    if not PROJECTS.is_dir():
+        fail(f"no Claude Code projects dir at {PROJECTS}")
+    vault = {s["session_id"]: s for s in load_index(a.index)["sessions"]} if a.index else None
+    current = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    here = os.path.abspath(a.cwd) if a.cwd else None
+    cfg = load_config()
+
+    rows = []
+    for jsonl in PROJECTS.glob("*/*.jsonl"):
+        meta = scan_transcript(jsonl)
+        if not a.all and meta["user_messages"] == 0:
+            continue  # empty or tool-only sessions
+        cwd = meta["cwd"]
+        if here and cwd != here and not (a.below and cwd and cwd.startswith(here + os.sep)):
+            continue
+        side = jsonl.parent / jsonl.stem
+        size = jsonl.stat().st_size + (
+            sum(p.stat().st_size for p in side.rglob("*") if p.is_file()) if side.is_dir() else 0
+        )
+        row = {
+            "session_id": jsonl.stem,
+            "title": meta["title"] or meta["first_prompt"][:80] or "(untitled)",
+            "cwd": cwd,
+            "cwd_exists": bool(cwd) and Path(cwd).is_dir(),
+            # set only when the session moved; resume still needs "cwd"
+            "last_cwd": meta["last_cwd"] if meta["last_cwd"] != cwd else None,
+            "started_at": meta["started_at"],
+            "last_activity_at": meta["last_activity_at"],
+            "user_messages": meta["user_messages"],
+            "assistant_messages": meta["assistant_messages"],
+            "bytes": size,
+            "size": human_size(size),
+            "current": jsonl.stem == current,
+        }
+        ex = exclusion([cwd, *meta["cwds"]], cfg)
+        if ex:
+            row["excluded"] = ex  # push refuses it without --allow-denied
+        if vault is not None:
+            v = vault.get(jsonl.stem)
+            if not v:
+                row["vault"] = "not pushed"
+            elif (v.get("last_activity_at") or "") >= (meta["last_activity_at"] or ""):
+                row["vault"] = "up to date"
+            else:
+                row["vault"] = "outdated"
+            if v:
+                row["vault_pushed_at"] = v.get("pushed_at")
+        rows.append(row)
+
+    rows.sort(key=lambda r: r["last_activity_at"] or "", reverse=True)
+    total = len(rows)
+    if a.limit:
+        rows = rows[: a.limit]
+    res = {"ok": True, "count": total, "shown": len(rows), "sessions": rows}
+    if vault is not None:
+        local_ids = {r["session_id"] for r in rows}
+        res["vault_only"] = [
+            {k: s.get(k) for k in ("session_id", "title", "cwd", "host", "pushed_at")}
+            for s in vault.values() if s["session_id"] not in local_ids
+        ] if not a.limit and not here else None
+    out(res)
 
 
 # ---------------------------------------------------------------- unpack
@@ -700,13 +896,17 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("pack", help="bundle a session for the vault")
-    p.add_argument("--session", help="session id (default: the current session)")
+    p.add_argument("--session", nargs="+", metavar="ID",
+                   help="session ids, or unique starts of them like the 8-character short ids "
+                        "`local` shows (default: the current session)")
     p.add_argument("--cwd", help="working directory, if the transcript has none")
     p.add_argument("--index", help="the vault's current sessions.json, to merge into")
-    p.add_argument("--previous-parts", nargs="*", help="part names this session had in the vault before")
+    p.add_argument("--previous-parts", nargs="*",
+                   help="part names this session had in the vault before (one session only; "
+                        "otherwise taken from --index)")
     p.add_argument("--out", help="staging dir (default: a new temp dir)")
     p.add_argument("--no-redact", action="store_true", help="skip secret redaction")
-    p.add_argument("--allow-denied", action="store_true", help="push even if cwd matches a deny glob")
+    p.add_argument("--allow-denied", action="store_true", help="push even if the session is excluded by the deny or allow globs")
     p.set_defaults(fn=cmd_pack)
 
     p = sub.add_parser("unpack", help="install a session pulled from the vault")
@@ -722,10 +922,20 @@ def main():
     p.add_argument("--index", required=True)
     p.set_defaults(fn=cmd_list)
 
+    p = sub.add_parser("local", help="list sessions stored on this machine")
+    p.add_argument("--index", help="the vault's sessions.json, to show what is pushed")
+    p.add_argument("--cwd", help="only sessions from this directory")
+    p.add_argument("--below", action="store_true", help="with --cwd, include subdirectories")
+    p.add_argument("--limit", type=int, help="show at most N sessions")
+    p.add_argument("--all", action="store_true", help="include sessions with no prompts")
+    p.set_defaults(fn=cmd_local)
+
     p = sub.add_parser("config", help="show or change local settings")
     p.add_argument("--set-vault", metavar="SLUG", help="artifact slug of the vault ('' to clear)")
     p.add_argument("--add-deny", action="append", metavar="GLOB")
     p.add_argument("--remove-deny", action="append", metavar="GLOB")
+    p.add_argument("--add-allow", action="append", metavar="GLOB")
+    p.add_argument("--remove-allow", action="append", metavar="GLOB")
     p.set_defaults(fn=cmd_config)
 
     a = ap.parse_args()
