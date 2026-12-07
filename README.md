@@ -28,7 +28,7 @@ Requirements: Python 3 (standard library only), and a Claude Code client with th
 
 ## Use
 
-- `/session-push`: pushes the current session. Use `/session-push <session-id>` for another one.
+- `/session-push`: pushes the current session. Name others by ID or short ID to push them instead, several at once if you like (`/session-push 3d19b1ed 769ef58b`), or use `/session-push pick` to choose from a list. Excluded sessions are skipped and reported.
 - `/session-pull`: lists the vault and installs the session you pick, then prints `cd <dir> && claude --resume <id>` for you to run.
 - `/session-list`: shows the sessions on this machine (title, folder, last activity, prompts, size) and whether each is in the vault and up to date. `/session-list here` limits it to the current folder.
 
@@ -76,7 +76,7 @@ Config lives at `~/.config/claude-session-sync/config.json` (`vault_slug`, `deny
 ## CLI reference
 
 ```
-sessionsync.py pack   [--session ID] [--index sessions.json] [--previous-parts N...] [--out DIR] [--no-redact] [--allow-denied]
+sessionsync.py pack   [--session ID ...] [--index sessions.json] [--previous-parts N...] [--out DIR] [--no-redact] [--allow-denied]
 sessionsync.py unpack --manifest PATH (--parts-dir DIR | --part NAME=PATH ...) [--target-cwd DIR] [--create-cwd] [--force]
 sessionsync.py list   --index sessions.json
 sessionsync.py local  [--index sessions.json] [--cwd DIR [--below]] [--limit N] [--all]

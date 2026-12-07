@@ -33,18 +33,24 @@ The artifact server serves no archive types, so bundles are base64 text. Each pa
 
 ## Push
 
-1. **Pick the session.** Default is the current session (the script reads `CLAUDE_CODE_SESSION_ID`). If the user names another, pass `--session <id>`.
-2. **Get the current index** (skip if the vault doesn't exist yet): `read_file` on the vault with `paths: ["sessions.json"]`. It is saved to disk; note the saved path from the result. If this session is already in it, note its `parts` list too.
+1. **Pick the sessions.** One push can carry several sessions.
+   - Nothing named: the current session (the script reads `CLAUDE_CODE_SESSION_ID`); pass no `--session`.
+   - IDs: pass them all, `--session <id> <id> ...`. Full IDs or the 8-character short IDs from the List table both work.
+   - Names, titles or row numbers from a list you showed earlier: run `local` (see List), match them to rows, and pass those rows' IDs. If a description matches several sessions or none, ask.
+   - "Let me pick", "choose" or similar: show the List table (step 3 of List), ask which ones, then push those.
+   - Before pushing more than one, say which sessions you're about to push (short ID and title) in one line.
+2. **Get the current index** (skip if the vault doesn't exist yet): `read_file` on the vault with `paths: ["sessions.json"]`. It is saved to disk; note the saved path from the result. The script reads each session's old parts from it, so parts the new push no longer has get removed.
 3. **Pack:**
    ```
-   python3 <base>/scripts/sessionsync.py pack --index <saved sessions.json> [--previous-parts <names...>] [--session <id>]
+   python3 <base>/scripts/sessionsync.py pack --index <saved sessions.json> [--session <id> ...]
    ```
-   - If it fails with "session is excluded", the user's folder rules stop it: either it worked in a denied folder (e.g. a work repo), or allow globs are set and it never worked in an allowed folder. The error says which. Tell them and push only if they say to, with `--allow-denied`.
+   - Excluded sessions: the user's folder rules stop a session that worked in a denied folder (e.g. a work repo), or, when allow globs are set, one that never worked in an allowed folder. With one session, pack fails with "session is excluded" and says why. With several, it packs the rest and lists the excluded ones in `skipped`, each with `why`; it fails only if all are excluded. Tell the user which were skipped and why, and push them only if they say to, with `--allow-denied`.
+   - If it fails because the sessions are too big for one publish (over 250 files or 60 MiB), split them into smaller groups and run Push once per group.
    - Report `redactions` if not empty (counts of secrets replaced with `[REDACTED:<kind>]`). Only pass `--no-redact` if the user asks.
 4. **Publish** with `publish_files`, passing the `publish_files` array from the pack output as `files` (each item already has `as` and `path`) and the pack output's `remove` array as `remove`:
    - Existing vault: `slug` and `base_version` (from `list_files` or `get_artifact`). If the artifact's read value isn't `owner`, pass `shared_live` too. On a version conflict, re-read the index and pack again.
    - New vault: no slug, `title: "Claude Code session vault"`, `icon: "archive"`. Then save the slug with `config --set-vault <slug>`.
-5. **Confirm** with `list_files`: each path in the pack output's `checksums` must be listed with that `sha256`. Then tell the user the session ID, title, size, and that they can run `/session-pull` on the other device.
+5. **Confirm** with `list_files`: each path in the pack output's `checksums` must be listed with that `sha256`. Then tell the user, for each entry in `sessions`, the short ID, title and size (`bundle_bytes`), any `skipped` sessions and why, and that they can run `/session-pull` on the other device.
 
 ## List
 

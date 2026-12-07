@@ -162,10 +162,18 @@ def find_session(session_id: str | None) -> tuple[str, Path]:
     if not PROJECTS.is_dir():
         fail(f"no Claude Code projects dir at {PROJECTS}")
     if session_id:
+        if not re.fullmatch(r"[0-9a-fA-F-]{4,36}", session_id):
+            fail(f"{session_id!r} is not a session ID (or the start of one)")
         hits = list(PROJECTS.glob(f"*/{session_id}.jsonl"))
         if not hits:
+            # A short ID, like the first 8 characters `local` shows.
+            hits = list(PROJECTS.glob(f"*/{session_id}*.jsonl"))
+        ids = {h.stem for h in hits}
+        if not ids:
             fail(f"session {session_id} not found under {PROJECTS}")
-        return session_id, hits[0]
+        if len(ids) > 1:
+            fail(f"{session_id} matches several sessions ({', '.join(sorted(ids))}); use more characters")
+        return hits[0].stem, hits[0]
     env_id = os.environ.get("CLAUDE_CODE_SESSION_ID")
     if env_id:
         hits = list(PROJECTS.glob(f"*/{env_id}.jsonl"))
@@ -450,24 +458,15 @@ def render_index_html(idx: dict) -> str:
 # ---------------------------------------------------------------- pack
 
 
-def cmd_pack(a):
-    cfg = load_config()
-    sid, jsonl = find_session(a.session)
+# publish_files limits: 256 files and 64 MiB per call. Leave headroom.
+MAX_PUBLISH_FILES = 250
+MAX_PUBLISH_BYTES = 60 * 1024 * 1024
+
+
+def pack_one(sid: str, jsonl: Path, meta: dict, cwd: str, cfg: dict, a, staging: Path) -> dict:
+    """Bundle one session into staging/s/<sid>/ and return its manifest."""
     proj_dir = jsonl.parent
     side_dir = proj_dir / sid
-    meta = scan_transcript(jsonl)
-    cwd = meta["cwd"] or a.cwd
-    if not cwd:
-        fail("could not find the session's working directory; pass --cwd")
-
-    ex = exclusion([cwd, *meta["cwds"]], cfg)
-    if ex:
-        if not a.allow_denied:
-            fail(f"session is excluded: {describe_exclusion(ex)}; pass --allow-denied to push it anyway")
-        eprint(f"warning: session is excluded ({describe_exclusion(ex)}); pushing anyway")
-
-    staging = Path(a.out or tempfile.mkdtemp(prefix="session-sync-push-"))
-    staging.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="session-sync-work-"))
     try:
         # Copy the session into a scratch tree: <id>.jsonl and <id>/...
@@ -549,17 +548,60 @@ def cmd_pack(a):
         "parts": parts,
     }
     (sdir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return manifest
+
+
+def cmd_pack(a):
+    cfg = load_config()
+    wanted = a.session or [None]  # None: the current session
+
+    # Resolve every session first, so a typo fails before any work.
+    picked, skipped, seen = [], [], set()
+    for want in wanted:
+        sid, jsonl = find_session(want)
+        if sid in seen:
+            continue
+        seen.add(sid)
+        meta = scan_transcript(jsonl)
+        cwd = meta["cwd"] or a.cwd
+        if not cwd:
+            fail(f"could not find the working directory of session {sid}; pass --cwd")
+        ex = exclusion([cwd, *meta["cwds"]], cfg)
+        if ex and not a.allow_denied:
+            skipped.append({"session_id": sid, "title": meta["title"], "excluded": ex,
+                            "why": describe_exclusion(ex)})
+            continue
+        if ex:
+            eprint(f"warning: session {sid} is excluded ({describe_exclusion(ex)}); pushing anyway")
+        picked.append((sid, jsonl, meta, cwd))
+
+    if not picked:
+        if len(skipped) == 1:
+            fail(f"session is excluded: {skipped[0]['why']}; pass --allow-denied to push it anyway")
+        out({"ok": False, "error": "every session is excluded; pass --allow-denied to push them anyway",
+             "skipped": skipped})
+        sys.exit(1)
+
+    staging = Path(a.out or tempfile.mkdtemp(prefix="session-sync-push-"))
+    staging.mkdir(parents=True, exist_ok=True)
+    idx = load_index(a.index)
+    before = {s.get("session_id"): s for s in idx["sessions"]}
+
+    manifests = [pack_one(sid, jsonl, meta, cwd, cfg, a, staging) for sid, jsonl, meta, cwd in picked]
 
     # Merge into the vault index.
-    idx = load_index(a.index)
     entry_keys = [
         "session_id", "title", "first_prompt", "cwd", "host", "pushed_at",
         "last_activity_at", "user_messages", "assistant_messages", "bundle_bytes",
     ]
-    entry = {k: manifest[k] for k in entry_keys}
-    entry["git_remote"] = manifest["git"].get("remote")
-    entry["parts"] = [p["name"] for p in parts]
-    idx["sessions"] = [s for s in idx["sessions"] if s.get("session_id") != sid] + [entry]
+    new_ids = {m["session_id"] for m in manifests}
+    entries = []
+    for m in manifests:
+        entry = {k: m[k] for k in entry_keys}
+        entry["git_remote"] = m["git"].get("remote")
+        entry["parts"] = [p["name"] for p in m["parts"]]
+        entries.append(entry)
+    idx["sessions"] = [s for s in idx["sessions"] if s.get("session_id") not in new_ids] + entries
     idx["format"] = FORMAT_VERSION
     idx["updated_at"] = now_iso()
     (staging / "sessions.json").write_text(json.dumps(idx, indent=2) + "\n")
@@ -568,29 +610,50 @@ def cmd_pack(a):
     files = [
         {"as": "index.html", "path": str(staging / "index.html")},
         {"as": "sessions.json", "path": str(staging / "sessions.json")},
-        {"as": f"s/{sid}/manifest.json", "path": str(sdir / "manifest.json")},
-    ] + [{"as": f"s/{sid}/{p['name']}", "path": str(sdir / p["name"])} for p in parts]
-    # Old parts of this session that the new push no longer has.
-    stale = []
-    if a.previous_parts:
-        keep = {p["name"] for p in parts}
-        stale = [f"s/{sid}/{n}" for n in a.previous_parts if n not in keep]
+    ]
+    stale, checksums, redactions = [], {}, collections.Counter()
+    for m in manifests:
+        sid, sdir = m["session_id"], staging / "s" / m["session_id"]
+        files.append({"as": f"s/{sid}/manifest.json", "path": str(sdir / "manifest.json")})
+        files += [{"as": f"s/{sid}/{p['name']}", "path": str(sdir / p["name"])} for p in m["parts"]]
+        checksums.update({f"s/{sid}/{p['name']}": p["sha256"] for p in m["parts"]})
+        redactions.update(m["redactions"])
+        # Old parts of this session that the new push no longer has: from the
+        # index, plus --previous-parts when pushing a single session.
+        old = set((before.get(sid) or {}).get("parts") or [])
+        if a.previous_parts and len(manifests) == 1:
+            old |= set(a.previous_parts)
+        keep = {p["name"] for p in m["parts"]}
+        stale += [f"s/{sid}/{n}" for n in sorted(old - keep)]
 
-    out({
+    total = sum(Path(f["path"]).stat().st_size for f in files)
+    if len(files) > MAX_PUBLISH_FILES or total > MAX_PUBLISH_BYTES:
+        fail(f"{len(manifests)} sessions make {len(files)} files, {human_size(total)}: more than one "
+             "publish_files call takes; push fewer sessions at once")
+
+    sessions = [{
+        "session_id": m["session_id"],
+        "title": m["title"],
+        "cwd": m["cwd"],
+        "raw_bytes": m["raw_bytes"],
+        "bundle_bytes": m["bundle_bytes"],
+        "parts": len(m["parts"]),
+        "redactions": m["redactions"],
+    } for m in manifests]
+    res = {
         "ok": True,
-        "session_id": sid,
-        "title": manifest["title"],
-        "cwd": cwd,
+        "sessions": sessions,
+        "skipped": skipped,  # excluded by the deny or allow globs
         "staging": str(staging),
-        "raw_bytes": manifest["raw_bytes"],
-        "bundle_bytes": len(data),
-        "parts": len(parts),
-        "redactions": manifest["redactions"],
+        "redactions": dict(redactions),
         "publish_files": files,
         "remove": stale,
         # Compare with list_files' sha256 after publishing.
-        "checksums": {f"s/{sid}/{p['name']}": p["sha256"] for p in parts},
-    })
+        "checksums": checksums,
+    }
+    if len(sessions) == 1:
+        res.update({k: sessions[0][k] for k in ("session_id", "title", "cwd", "raw_bytes", "bundle_bytes", "parts")})
+    out(res)
 
 
 # ---------------------------------------------------------------- list
@@ -833,10 +896,14 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("pack", help="bundle a session for the vault")
-    p.add_argument("--session", help="session id (default: the current session)")
+    p.add_argument("--session", nargs="+", metavar="ID",
+                   help="session ids, or unique starts of them like the 8-character short ids "
+                        "`local` shows (default: the current session)")
     p.add_argument("--cwd", help="working directory, if the transcript has none")
     p.add_argument("--index", help="the vault's current sessions.json, to merge into")
-    p.add_argument("--previous-parts", nargs="*", help="part names this session had in the vault before")
+    p.add_argument("--previous-parts", nargs="*",
+                   help="part names this session had in the vault before (one session only; "
+                        "otherwise taken from --index)")
     p.add_argument("--out", help="staging dir (default: a new temp dir)")
     p.add_argument("--no-redact", action="store_true", help="skip secret redaction")
     p.add_argument("--allow-denied", action="store_true", help="push even if the session is excluded by the deny or allow globs")

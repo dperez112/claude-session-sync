@@ -256,6 +256,75 @@ class RoundTrip(unittest.TestCase):
         self.assertNotIn(str(self.a), text)
 
 
+class PushSeveral(unittest.TestCase):
+    """Pushing several sessions at once, by full or short ID."""
+
+    setUp = RoundTrip.setUp
+    tearDown = RoundTrip.tearDown
+    pack = RoundTrip.pack
+
+    def add_session(self, sid, folder, when="2026-06-01T00:00:00Z"):
+        proj = self.a / ".claude" / "projects" / sessionsync.slug_for(str(folder))
+        proj.mkdir(parents=True, exist_ok=True)
+        (proj / f"{sid}.jsonl").write_text(json.dumps(
+            {"type": "user", "cwd": str(folder), "timestamp": when,
+             "message": {"role": "user", "content": f"session {sid[:4]}"}}) + "\n")
+        return sid
+
+    def test_short_ids_several_sessions_one_index(self):
+        other = self.add_session("abcdef01-0000-0000-0000-000000000000", self.cwd_a)
+        _, out = run(["pack", "--session", SID[:8], other[:8], "--out", str(self.tmp / "vault")], self.a)
+        self.assertEqual({s["session_id"] for s in out["sessions"]}, {SID, other})
+        idx = json.loads((self.tmp / "vault" / "sessions.json").read_text())
+        self.assertEqual({s["session_id"] for s in idx["sessions"]}, {SID, other})
+        published = {f["as"] for f in out["publish_files"]}
+        for sid in (SID, other):
+            self.assertIn(f"s/{sid}/manifest.json", published)
+            self.assertIn(f"s/{sid}/bundle.b64.txt", out["checksums"])
+        self.assertEqual(out["redactions"], {"anthropic-key": 1})
+
+        # Each one unpacks on device B.
+        for sid in (SID, other):
+            man = self.tmp / "vault" / "s" / sid
+            run(["unpack", "--manifest", str(man / "manifest.json"), "--parts-dir", str(man),
+                 "--target-cwd", str(self.b / "src" / "proj")], self.b)
+
+    def test_excluded_sessions_are_skipped_not_fatal(self):
+        work = self.a / "work" / "repo"
+        work.mkdir(parents=True)
+        bad = self.add_session("abcdef02-0000-0000-0000-000000000000", work)
+        run(["config", "--add-deny", str(self.a / "work") + "/*"], self.a)
+
+        _, out = run(["pack", "--session", SID, bad, "--out", str(self.tmp / "v")], self.a)
+        self.assertEqual([s["session_id"] for s in out["sessions"]], [SID])
+        self.assertEqual([s["session_id"] for s in out["skipped"]], [bad])
+        self.assertNotIn(f"s/{bad}/manifest.json", {f["as"] for f in out["publish_files"]})
+
+        code, res = run(["pack", "--session", bad, "--out", str(self.tmp / "v")], self.a, check=False)
+        self.assertIn("session is excluded", res["error"])
+
+    def test_ambiguous_or_unknown_short_id_fails(self):
+        self.add_session("abcdef03-0000-0000-0000-000000000000", self.cwd_a)
+        self.add_session("abcdef04-0000-0000-0000-000000000000", self.cwd_a)
+        _, res = run(["pack", "--session", "abcdef0", "--out", str(self.tmp / "v")], self.a, check=False)
+        self.assertIn("several sessions", res["error"])
+        _, res = run(["pack", "--session", "ffffffff", "--out", str(self.tmp / "v")], self.a, check=False)
+        self.assertIn("not found", res["error"])
+        _, res = run(["pack", "--session", "../x", "--out", str(self.tmp / "v")], self.a, check=False)
+        self.assertIn("not a session ID", res["error"])
+
+    def test_stale_parts_come_from_the_index(self):
+        self.pack()
+        idx_path = self.tmp / "vault" / "sessions.json"
+        idx = json.loads(idx_path.read_text())
+        idx["sessions"][0]["parts"] = ["bundle.b64.part001.txt", "bundle.b64.part002.txt"]
+        idx_path.write_text(json.dumps(idx))
+        _, out = run(["pack", "--session", SID, "--index", str(idx_path),
+                      "--out", str(self.tmp / "v2")], self.a)
+        self.assertEqual(out["remove"], [f"s/{SID}/bundle.b64.part001.txt",
+                                         f"s/{SID}/bundle.b64.part002.txt"])
+
+
 class Units(unittest.TestCase):
     def test_path_rewriter_boundaries(self):
         f = sessionsync.make_path_rewriter([("/Users/dan", "/home/d")])
