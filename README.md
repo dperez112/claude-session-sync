@@ -82,3 +82,7 @@ Every command prints JSON. `unpack` exits 2 when it needs `--target-cwd` and 3 w
 ```bash
 python3 -m unittest discover tests
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
