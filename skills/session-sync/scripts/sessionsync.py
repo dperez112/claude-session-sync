@@ -9,6 +9,7 @@ local disk:
   pack     bundle a session into a staging dir laid out like the vault
   unpack   verify, reassemble, rewrite paths and install a pulled session
   list     show the sessions in a vault index (sessions.json)
+  local    show the sessions stored on this machine
   config   show or edit local settings (vault slug, deny globs)
 
 Every command prints a JSON result on stdout; human notes go to stderr.
@@ -197,18 +198,22 @@ def scan_transcript(path: Path) -> dict:
                 title = d.get("title") or d.get("aiTitle") or title
             elif typ == "custom-title":
                 custom = d.get("customTitle") or d.get("title") or custom
-            elif typ == "user":
-                n_user += 1
-                if first_prompt is None:
-                    c = (d.get("message") or {}).get("content")
-                    if isinstance(c, str):
-                        first_prompt = c
-                    elif isinstance(c, list):
-                        for part in c:
-                            if isinstance(part, dict) and part.get("type") == "text":
-                                first_prompt = part.get("text")
-                                break
-            elif typ == "assistant":
+            elif typ == "user" and not d.get("isMeta") and not d.get("isSidechain"):
+                # Tool results also arrive as "user" events; count only prompts.
+                c = (d.get("message") or {}).get("content")
+                text = None
+                if isinstance(c, str):
+                    text = c
+                elif isinstance(c, list):
+                    for part in c:
+                        if isinstance(part, dict) and part.get("type") == "text":
+                            text = part.get("text")
+                            break
+                if text is not None and not text.startswith("<"):
+                    n_user += 1
+                    if first_prompt is None:
+                        first_prompt = text
+            elif typ == "assistant" and not d.get("isSidechain"):
                 n_assistant += 1
             if isinstance(d.get("gitBranch"), str) and d["gitBranch"]:
                 git_branch = d["gitBranch"]
@@ -545,6 +550,76 @@ def cmd_list(a):
     out({"ok": True, "count": len(rows), "sessions": rows})
 
 
+# ---------------------------------------------------------------- local
+
+
+def human_size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n} B"
+
+
+def cmd_local(a):
+    """List the sessions stored on this machine, newest first."""
+    if not PROJECTS.is_dir():
+        fail(f"no Claude Code projects dir at {PROJECTS}")
+    vault = {s["session_id"]: s for s in load_index(a.index)["sessions"]} if a.index else None
+    current = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    here = os.path.abspath(a.cwd) if a.cwd else None
+
+    rows = []
+    for jsonl in PROJECTS.glob("*/*.jsonl"):
+        meta = scan_transcript(jsonl)
+        if not a.all and meta["user_messages"] == 0:
+            continue  # empty or tool-only sessions
+        cwd = meta["cwd"]
+        if here and cwd != here and not (a.below and cwd and cwd.startswith(here + os.sep)):
+            continue
+        side = jsonl.parent / jsonl.stem
+        size = jsonl.stat().st_size + (
+            sum(p.stat().st_size for p in side.rglob("*") if p.is_file()) if side.is_dir() else 0
+        )
+        row = {
+            "session_id": jsonl.stem,
+            "title": meta["title"] or meta["first_prompt"][:80] or "(untitled)",
+            "cwd": cwd,
+            "cwd_exists": bool(cwd) and Path(cwd).is_dir(),
+            "started_at": meta["started_at"],
+            "last_activity_at": meta["last_activity_at"],
+            "user_messages": meta["user_messages"],
+            "assistant_messages": meta["assistant_messages"],
+            "bytes": size,
+            "size": human_size(size),
+            "current": jsonl.stem == current,
+        }
+        if vault is not None:
+            v = vault.get(jsonl.stem)
+            if not v:
+                row["vault"] = "not pushed"
+            elif (v.get("last_activity_at") or "") >= (meta["last_activity_at"] or ""):
+                row["vault"] = "up to date"
+            else:
+                row["vault"] = "outdated"
+            if v:
+                row["vault_pushed_at"] = v.get("pushed_at")
+        rows.append(row)
+
+    rows.sort(key=lambda r: r["last_activity_at"] or "", reverse=True)
+    total = len(rows)
+    if a.limit:
+        rows = rows[: a.limit]
+    res = {"ok": True, "count": total, "shown": len(rows), "sessions": rows}
+    if vault is not None:
+        local_ids = {r["session_id"] for r in rows}
+        res["vault_only"] = [
+            {k: s.get(k) for k in ("session_id", "title", "cwd", "host", "pushed_at")}
+            for s in vault.values() if s["session_id"] not in local_ids
+        ] if not a.limit and not here else None
+    out(res)
+
+
 # ---------------------------------------------------------------- unpack
 
 
@@ -721,6 +796,14 @@ def main():
     p = sub.add_parser("list", help="list sessions in a vault index")
     p.add_argument("--index", required=True)
     p.set_defaults(fn=cmd_list)
+
+    p = sub.add_parser("local", help="list sessions stored on this machine")
+    p.add_argument("--index", help="the vault's sessions.json, to show what is pushed")
+    p.add_argument("--cwd", help="only sessions from this directory")
+    p.add_argument("--below", action="store_true", help="with --cwd, include subdirectories")
+    p.add_argument("--limit", type=int, help="show at most N sessions")
+    p.add_argument("--all", action="store_true", help="include sessions with no prompts")
+    p.set_defaults(fn=cmd_local)
 
     p = sub.add_parser("config", help="show or change local settings")
     p.add_argument("--set-vault", metavar="SLUG", help="artifact slug of the vault ('' to clear)")

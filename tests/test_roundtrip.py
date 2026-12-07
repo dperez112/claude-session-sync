@@ -120,6 +120,50 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(idx["sessions"][0]["title"], "Test session")
 
 
+    def test_local_lists_sessions_with_vault_status(self):
+        self.pack()
+        index = str(self.tmp / "vault" / "sessions.json")
+        proj = self.a / ".claude" / "projects" / sessionsync.slug_for(str(self.cwd_a))
+
+        # A second session with a prompt, never pushed; and one with no prompts.
+        other = "99999999-8888-7777-6666-555555555555"
+        (proj / f"{other}.jsonl").write_text(json.dumps(
+            {"type": "user", "cwd": str(self.cwd_a), "timestamp": "2026-02-01T00:00:00Z",
+             "message": {"role": "user", "content": "newer session"}}) + "\n")
+        (proj / "00000000-0000-0000-0000-000000000000.jsonl").write_text(
+            json.dumps({"type": "system", "timestamp": "2026-03-01T00:00:00Z"}) + "\n")
+
+        _, res = run(["local", "--index", index], self.a)
+        self.assertEqual([s["session_id"] for s in res["sessions"]], [other, SID])
+        status = {s["session_id"]: s["vault"] for s in res["sessions"]}
+        self.assertEqual(status, {other: "not pushed", SID: "up to date"})
+        self.assertEqual(res["sessions"][1]["user_messages"], 1)  # tool results don't count
+        self.assertEqual(res["vault_only"], [])
+
+        # New activity after the push makes the vault copy outdated.
+        with open(proj / f"{SID}.jsonl", "a") as f:
+            f.write(json.dumps({"type": "user", "cwd": str(self.cwd_a),
+                                "timestamp": "2026-01-02T00:00:00Z",
+                                "message": {"role": "user", "content": "more"}}) + "\n")
+        _, res = run(["local", "--index", index, "--limit", "1"], self.a)
+        self.assertEqual((res["count"], res["shown"]), (2, 1))
+        _, res = run(["local", "--index", index], self.a)
+        self.assertEqual({s["session_id"]: s["vault"] for s in res["sessions"]}[SID], "outdated")
+
+        # --all includes the prompt-less session; --cwd filters by folder.
+        _, res = run(["local", "--all"], self.a)
+        self.assertEqual(res["count"], 3)
+        _, res = run(["local", "--cwd", str(self.a)], self.a)
+        self.assertEqual(res["count"], 0)
+        _, res = run(["local", "--cwd", str(self.a), "--below"], self.a)
+        self.assertEqual(res["count"], 2)
+
+        # A vault session missing locally shows up in vault_only.
+        (proj / f"{SID}.jsonl").unlink()
+        _, res = run(["local", "--index", index], self.a)
+        self.assertEqual([s["session_id"] for s in res["vault_only"]], [SID])
+
+
 class Units(unittest.TestCase):
     def test_path_rewriter_boundaries(self):
         f = sessionsync.make_path_rewriter([("/Users/dan", "/home/d")])

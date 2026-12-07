@@ -1,6 +1,6 @@
 ---
 name: session-sync
-description: Move Claude Code sessions between devices using a private Claude artifact (the "session vault") as storage. Use when the user wants to push, upload, save, send or sync the current (or another) Claude Code session so they can continue it on another computer, or to pull, download, restore, import or resume a session that was pushed from another device. Also covers listing what is in the vault.
+description: Move Claude Code sessions between devices using a private Claude artifact (the "session vault") as storage. Use when the user wants to push, upload, save, send or sync the current (or another) Claude Code session so they can continue it on another computer, or to pull, download, restore, import or resume a session that was pushed from another device. Also use to list or show the user's Claude Code sessions or conversations on this machine, and what is in the vault.
 ---
 
 # Session sync
@@ -45,6 +45,18 @@ The artifact server serves no archive types, so bundles are base64 text. Each pa
    - Existing vault: `slug` and `base_version` (from `list_files` or `get_artifact`). If the artifact's read value isn't `owner`, pass `shared_live` too. On a version conflict, re-read the index and pack again.
    - New vault: no slug, `title: "Claude Code session vault"`, `icon: "archive"`. Then save the slug with `config --set-vault <slug>`.
 5. **Confirm** with `list_files`: each path in the pack output's `checksums` must be listed with that `sha256`. Then tell the user the session ID, title, size, and that they can run `/session-pull` on the other device.
+
+## List
+
+1. If a vault exists (see "Finding the vault"), `read_file` with `paths: ["sessions.json"]` and note the saved path. Skip this if there is no vault.
+2. Run:
+   ```
+   python3 <base>/scripts/sessionsync.py local [--index <saved sessions.json>] [--limit 20] [--cwd <dir> [--below]] [--all]
+   ```
+   Default to `--limit 20`. For "here" or "this project", pass `--cwd` with the current directory (add `--below` to include subfolders). `--all` also includes sessions with no prompts.
+3. Show a compact table, newest first: title, folder (shorten the home folder to `~`), last activity (relative, e.g. "2h ago"), prompts, size, and vault status (`up to date`, `outdated` or `not pushed`, only when an index was passed). Mark the current session. Add the session ID in a short form (first 8 characters) so the user can refer to it. Say how many more there are when `count` is larger than `shown`.
+4. If `vault_only` is not empty, list those too: sessions in the vault that are not on this machine, which `/session-pull` can install.
+5. Don't read transcripts to describe sessions; the titles come from the script.
 
 ## Pull
 
